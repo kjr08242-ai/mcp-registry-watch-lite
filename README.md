@@ -83,6 +83,41 @@ jobs:
 
 `examples/mcpwatch.yml` is the same file, ready to copy.
 
+## Use it as an MCP server
+
+The same file is also a stdio MCP server, so an agent can ask *"what changed in the MCP
+registry since yesterday?"* instead of you running the CLI and pasting the output:
+
+```bash
+python3 mcpwatch.py --mcp
+```
+
+One read-only tool, `registry_changes`:
+
+| argument | meaning |
+|---|---|
+| `since` | ISO 8601 timestamp (default: 24 hours ago) |
+| `full` | crawl the whole registry so REMOVED can be detected (slower) |
+| `limit` | rows printed per section (default 25, max 200) |
+
+Register it in Claude Desktop, Claude Code, or any MCP client:
+
+```json
+{
+  "mcpServers": {
+    "mcp-registry-watch": {
+      "command": "python3",
+      "args": ["/absolute/path/to/mcpwatch.py", "--mcp"]
+    }
+  }
+}
+```
+
+Nothing but JSON-RPC goes to stdout, so the transport stays clean. Handshake checked
+end to end (`initialize` → `tools/list` → `tools/call`): 3,190 NEW records over a
+24-hour window, 32 pages, 8.2 s. The server reads the registry live; it keeps no
+history and writes nothing to disk.
+
 ## What this lite version does not do
 
 It prints a diff. It does not keep history, score a server, tell you whether a

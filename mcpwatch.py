@@ -151,8 +151,178 @@ def iso_hours_ago(hours):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours * 3600))
 
 
+def diff_scan(state_path, since=None, full=False, page_size=100, max_pages=600,
+              timeout=30.0, verbose=False):
+    """Crawl the registry and compare it with the saved snapshot. Never writes."""
+    state = load_state(state_path)
+    known = dict(state["servers"]) if state else {}
+    baseline = state is None
+    if since:
+        window = since
+    elif state and not full:
+        window = iso_hours_ago(OVERLAP_HOURS)
+    else:
+        window = None  # full crawl
+
+    entries, stats = crawl(min(max(page_size, 1), 100), max_pages, window, timeout, verbose)
+
+    current, by_key = {}, {}
+    for entry in entries:
+        key = server_key(entry)
+        by_key[key] = entry
+        current[key] = fingerprint(entry)
+
+    added = [(k, by_key[k]) for k in current if k not in known]
+    changed = [(k, by_key[k]) for k in current if k in known and known[k] != current[k]]
+    gone = []
+    # Only a complete crawl can prove a server is gone. A truncated one just did
+    # not reach the end of the list, and calling that REMOVED would be wrong.
+    if window is None and not stats["truncated"]:
+        gone = [(key, None) for key in known if key not in current]
+
+    payload = {
+        "generatedAt": iso_now(),
+        "registry": REGISTRY,
+        "baseline": baseline,
+        "mode": "full" if window is None else "incremental",
+        "window": window,
+        "stats": dict(stats, read=len(current), known=len(known), stateFile=state_path),
+        "new": [{"server": k, "detail": describe(e)} for k, e in added],
+        "updated": [{"server": k, "detail": describe(e)} for k, e in changed],
+        "removed": [{"server": k} for k, _ in gone],
+    }
+    return {"payload": payload, "new": added, "updated": changed, "removed": gone,
+            "baseline": baseline, "current": current, "known": known}
+
+
+# --- MCP server mode -------------------------------------------------------
+# A stdio MCP server (JSON-RPC 2.0 over stdin/stdout) so an MCP client can ask
+# what changed instead of running the CLI itself. Nothing is written to stdout
+# except protocol messages.
+
+MCP_PROTOCOL = "2025-06-18"
+SERVER_INFO = {"name": "mcp-registry-watch", "version": "1.1.0"}
+TOOL = {
+    "name": "registry_changes",
+    "title": "MCP Registry changes",
+    "description": (
+        "What changed in the Official MCP Registry (registry.modelcontextprotocol.io): "
+        "servers that are NEW, UPDATED or REMOVED since a point in time. "
+        "Read-only; needs no account, key or install step."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "since": {
+                "type": "string",
+                "description": "ISO 8601 timestamp, e.g. 2026-12-10T00:00:00Z. Defaults to 24 hours ago.",
+            },
+            "full": {
+                "type": "boolean",
+                "description": "Crawl the whole registry so REMOVED can be detected. Slower (minutes).",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Rows printed per section (default 25, max 200).",
+            },
+        },
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": True, "openWorldHint": True},
+}
+
+
+def tool_text(payload, added, changed, gone, limit):
+    stats = payload["stats"]
+    lines = ["MCP Registry diff — %s mode, %d record(s) from %d page(s) in %ss"
+             % (payload["mode"], stats["read"], stats["pages"], stats["seconds"])]
+    if payload["window"]:
+        lines.append("window: servers updated since %s (+%dh overlap)" % (payload["window"], OVERLAP_HOURS))
+    if payload["baseline"] and payload["mode"] == "full":
+        lines.append("first run against this state file: every record counts as NEW")
+    if stats["truncated"]:
+        lines.append("! stopped at the page cap: this snapshot is partial and REMOVED is not computed")
+    for label, rows in (("NEW", added), ("UPDATED", changed), ("REMOVED", gone)):
+        lines.append("")
+        lines.append("%s (%d)" % (label, len(rows)))
+        for key, entry in rows[:limit]:
+            lines.append("  %s — %s" % (key, describe(entry) if entry else "no longer in the registry"))
+        if len(rows) > limit:
+            lines.append("  … and %d more" % (len(rows) - limit))
+    return "\n".join(lines)
+
+
+def serve_mcp(state_path, page_size, max_pages, timeout):
+    """Speak MCP over stdio until stdin closes."""
+
+    def handle(msg):
+        if not isinstance(msg, dict):
+            return None
+        method = msg.get("method") or ""
+        if method.startswith("notifications/") or method == "initialized":
+            return None
+        msg_id = msg.get("id")
+        if method == "initialize":
+            params = msg.get("params") or {}
+            wanted = params.get("protocolVersion")
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {
+                "protocolVersion": wanted if isinstance(wanted, str) else MCP_PROTOCOL,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": SERVER_INFO,
+            }}
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": [TOOL]}}
+        if method == "tools/call":
+            params = msg.get("params") or {}
+            if params.get("name") != TOOL["name"]:
+                return {"jsonrpc": "2.0", "id": msg_id,
+                        "error": {"code": -32602, "message": "unknown tool: %s" % params.get("name")}}
+            args = params.get("arguments") or {}
+            try:
+                full = bool(args.get("full"))
+                since = None if full else (args.get("since") or iso_hours_ago(24))
+                try:
+                    limit = max(1, min(int(args.get("limit", 25)), 200))
+                except (TypeError, ValueError):
+                    limit = 25
+                scan = diff_scan(state_path, since=since, full=full, page_size=page_size,
+                                 max_pages=max_pages, timeout=timeout)
+                text = tool_text(scan["payload"], scan["new"], scan["updated"],
+                                 scan["removed"], limit)
+                return {"jsonrpc": "2.0", "id": msg_id,
+                        "result": {"content": [{"type": "text", "text": text}], "isError": False}}
+            except (RuntimeError, ValueError) as exc:
+                return {"jsonrpc": "2.0", "id": msg_id,
+                        "result": {"content": [{"type": "text", "text": "registry read failed: %s" % exc}],
+                                   "isError": True}}
+        return {"jsonrpc": "2.0", "id": msg_id,
+                "error": {"code": -32601, "message": "method not found: %s" % method}}
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(msg, list):
+            replies = [r for r in (handle(m) for m in msg) if r]
+            out = replies or None
+        else:
+            out = handle(msg)
+        if out is None:
+            continue
+        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Diff the Official MCP Registry between two runs.")
+    ap.add_argument("--mcp", action="store_true", help="run as a stdio MCP server for MCP clients")
     ap.add_argument("--state", default=DEFAULT_STATE, help="snapshot file (default: %s)" % DEFAULT_STATE)
     ap.add_argument("--full", action="store_true", help="crawl the whole registry and detect REMOVED servers")
     ap.add_argument("--since", metavar="ISO8601", help="only read servers updated after this time")
@@ -164,56 +334,26 @@ def main(argv=None):
     ap.add_argument("--verbose", "-v", action="store_true", help="page progress on stderr")
     args = ap.parse_args(argv)
 
-    state = load_state(args.state)
-    known = dict(state["servers"]) if state else {}
-    baseline = state is None
-
-    if args.since:
-        since = args.since
-    elif state and not args.full:
-        since = iso_hours_ago(OVERLAP_HOURS)
-    else:
-        since = None  # full crawl
+    if args.mcp:
+        return serve_mcp(args.state, args.limit, args.max_pages, args.timeout)
 
     try:
-        entries, stats = crawl(min(max(args.limit, 1), 100), args.max_pages, since, args.timeout, args.verbose)
+        scan = diff_scan(args.state, since=args.since, full=args.full, page_size=args.limit,
+                         max_pages=args.max_pages, timeout=args.timeout, verbose=args.verbose)
     except RuntimeError as exc:
         print("mcpwatch: %s" % exc, file=sys.stderr)
         return 2
 
-    current, by_key = {}, {}
-    for entry in entries:
-        key = server_key(entry)
-        by_key[key] = entry
-        current[key] = fingerprint(entry)
-
-    new = [(k, by_key[k]) for k in current if k not in known]
-    updated = [(k, by_key[k]) for k in current if k in known and known[k] != current[k]]
-    removed = []
-    # Only a complete crawl can prove a server is gone. A truncated one just did
-    # not reach the end of the list, and calling that REMOVED would be wrong.
-    if since is None and not stats["truncated"]:
-        removed = [(key, None) for key in known if key not in current]
-
-    generated_at = iso_now()
-    payload = {
-        "generatedAt": generated_at,
-        "registry": REGISTRY,
-        "baseline": baseline,
-        "mode": "full" if since is None else "incremental",
-        "window": since,
-        "stats": dict(stats, read=len(current), known=len(known), stateFile=args.state),
-        "new": [{"server": k, "detail": describe(e)} for k, e in new],
-        "updated": [{"server": k, "detail": describe(e)} for k, e in updated],
-        "removed": [{"server": k} for k, _ in removed],
-    }
+    payload, new, updated, removed = scan["payload"], scan["new"], scan["updated"], scan["removed"]
+    baseline, stats = scan["baseline"], payload["stats"]
+    since = payload["window"]
 
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         label = " (first run: baseline)" if baseline and since is None else ""
         print("mcpwatch — %s mode%s, %d record(s) from %d page(s) in %ss"
-              % (payload["mode"], label, len(current), stats["pages"], stats["seconds"]))
+              % (payload["mode"], label, stats["read"], stats["pages"], stats["seconds"]))
         if since:
             print("  window: updated since %s (+%dh overlap)" % (since, OVERLAP_HOURS))
         if stats["truncated"]:
@@ -226,11 +366,11 @@ def main(argv=None):
             print("\n(REMOVED needs --full: an incremental run only reads what changed.)")
 
     if not args.dry_run:
-        merged = dict(known)
-        merged.update(current)
+        merged = dict(scan["known"])
+        merged.update(scan["current"])
         if since is None:
-            merged = current
-        save_state(args.state, merged, generated_at)
+            merged = scan["current"]
+        save_state(args.state, merged, payload["generatedAt"])
 
     return 0 if not (new or updated or removed) else 1
 
