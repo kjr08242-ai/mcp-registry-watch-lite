@@ -1,0 +1,27 @@
+name: mcp-registry-diff
+on:
+  schedule: [{cron: "0 7 * * *"}]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 mcpwatch.py --state state.json --json > changes.json || true
+      - name: Summarise
+        run: |
+          if [ -s changes.json ]; then
+            echo "### MCP registry changes" >> $GITHUB_STEP_SUMMARY
+            python3 -c "import json;d=json.load(open('changes.json'));print(len(d['new']),'new,',len(d['updated']),'updated')" >> $GITHUB_STEP_SUMMARY
+          fi
+      - name: Save snapshot
+        run: |
+          git config user.name  github-actions
+          git config user.email actions@github.com
+          git add state.json && git commit -m "mcpwatch: $(date -u +%F)" && git push || echo "no change"
