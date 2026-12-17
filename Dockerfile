@@ -1,10 +1,8 @@
-# syntax=docker/dockerfile:1
-#
 # mcp-registry-watch-lite — one Python file, standard library only.
 #
 # The same file is both a CLI and a stdio MCP server. The image below runs it as
-# the MCP server (`--mcp`), so a client that launches the container gets
-# `registry_changes` without installing anything:
+# the MCP server (`--mcp`), so a client that launches the container gets the
+# `registry_changes` tool without installing anything:
 #
 #   docker build -t mcp-registry-watch-lite .
 #   docker run -i --rm mcp-registry-watch-lite
