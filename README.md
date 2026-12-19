@@ -3,6 +3,8 @@
 One file. No dependencies. Tells you **what changed in the Official MCP Registry** since your last run —
 so you stop re-reading 40,000 records to find the three that matter this morning.
 
+Glama listing: <https://glama.ai/mcp/servers/kjr08242-ai/mcp-registry-watch-lite>
+
 ```bash
 curl -O https://raw.githubusercontent.com/kjr08242-ai/mcp-registry-watch-lite/main/mcpwatch.py
 python3 mcpwatch.py            # first run: baseline snapshot
@@ -117,6 +119,14 @@ Nothing but JSON-RPC goes to stdout, so the transport stays clean. Handshake che
 end to end (`initialize` → `tools/list` → `tools/call`): 3,190 NEW records over a
 24-hour window, 32 pages, 8.2 s. The server reads the registry live; it keeps no
 history and writes nothing to disk.
+
+## On Glama
+
+This server is listed in the [Glama MCP server directory](https://glama.ai/mcp/servers/kjr08242-ai/mcp-registry-watch-lite).
+
+From that listing you can browse the server's tools and check its quality score, and test
+the server online with [MCP Inspector](https://glama.ai/mcp/inspector) before installing
+anything.
 
 ## What this lite version does not do
 
