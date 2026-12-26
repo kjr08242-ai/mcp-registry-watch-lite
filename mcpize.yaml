@@ -1,0 +1,26 @@
+# mcpize.yaml — mcp-registry-watch on MCPize (draft, 2026-12-26)
+#
+# Route: HTTP (MCPize's recommended transport). Needs two files in the repo root:
+#   mcpwatch.py     — existing single-file stdio MCP server (unchanged)
+#   mcpize_http.py  — HTTP wrapper for the same `registry_changes` tool (in this folder, tested)
+#
+# Schema: https://raw.githubusercontent.com/mcpize/cli/main/schemas/mcpize.schema.json
+# Validated locally with mcpize CLI 1.4.0: `mcpize doctor --manifest` (see DEPLOY_PRECHECK.md).
+# No secrets and no subscriber credentials: the tool reads the public registry and needs no key.
+#
+# TODO (not confirmed in MCPize docs): a zero-dependency Python project may or may not need a
+# build.install step. Docs only show `uv sync --frozen --no-dev` for the uv/FastMCP template.
+# If `mcpize deploy` fails at the install step, add a requirements.txt (empty) and
+#   build:
+#     install: pip install -r requirements.txt
+# See DEPLOY_PRECHECK.md "남은 확인 항목".
+version: 1
+name: mcp-registry-watch
+description: What changed in the Official MCP Registry since a timestamp — new servers and new versions, with descriptions and websites.
+
+runtime: python
+entry: mcpize_http.py
+
+startCommand:
+  type: http
+  command: python3 mcpize_http.py

@@ -1,0 +1,11 @@
+# .mcpizeignore — put in the repo root (draft, 2026-12-26)
+# MCPize's CLI leaves these out of the deploy/analyze archive.
+# Dockerfile is excluded on purpose: it is a stdio image for Glama, and a
+# Dockerfile in the archive makes MCPize treat the project as runtime
+# "container" (HTTP only, no stdio bridge). Our route is runtime: python
+# with mcpize_http.py.
+Dockerfile
+.dockerignore
+examples/
+__pycache__/
+*.pyc
